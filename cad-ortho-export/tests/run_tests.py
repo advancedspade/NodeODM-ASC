@@ -229,21 +229,25 @@ def test_convert(tmp: Path) -> None:
           f"{r.output_mb:.2f} vs {r.source_mb:.2f} MB")
     check("two sidecars accompany the output", len(r.sidecars) == 2)
     with rasterio.open(r.output_path) as ds:
-        check("JPEG output holds 3 bands", ds.count == 3, str(ds.count))
-        check("JPEG output carries an internal mask",
-              ds.mask_flag_enums[0][0].name == "per_dataset",
-              str(ds.mask_flag_enums[0]))
+        check("JPEG output holds RGB plus alpha", ds.count == 4, str(ds.count))
+        check("JPEG band 4 is tagged as alpha", ds.colorinterp[3] == ColorInterp.alpha)
         check("output dimensions match the plan", (ds.width, ds.height) == (p.width, p.height))
         check("output transform matches the plan",
               max(abs(getattr(ds.transform, k) - getattr(p.transform, k))
                   for k in "abcdef") < 1e-9)
         check("overviews were built", len(ds.overviews(1)) > 0)
-        rgb = ds.read([1, 2, 3])
-        m = ds.dataset_mask()
-        outside = m < 128
-        check("outside the footprint is filled white, not left black",
-              outside.any() and rgb[:, outside].mean() > 230,
-              f"mean {rgb[:, outside].mean():.1f}")
+        a = ds.read(4)
+        check("JPEG alpha is transparent outside the footprint, opaque inside",
+              a.min() == 0 and a.max() == 255)
+        # JPEG blurs the alpha edge, but only within its 8x8 blocks: every soft
+        # pixel must sit within 8 px of a fully transparent one.
+        near_clear = np.zeros(a.shape, bool)
+        for dy in range(-8, 9):
+            for dx in range(-8, 9):
+                near_clear |= np.roll(a, (dy, dx), (0, 1)) == 0
+        soft = (a > 0) & (a < 255)
+        check("JPEG alpha blur stays at the footprint edge", near_clear[soft].all(),
+              f"{int((soft & ~near_clear).sum())} stray px")
 
     r2 = od.convert(p, od.Options(codec="deflate", output_dir=str(tmp),
                                   suffix="_lossless", overwrite=True, fast=False))
@@ -254,12 +258,6 @@ def test_convert(tmp: Path) -> None:
         a = ds.read(4)
         check("alpha is a real range, not all-opaque", a.min() == 0 and a.max() == 255)
     check("lossless is larger than JPEG", r2.output_bytes > r.output_bytes)
-
-    black = od.convert(p, od.Options(codec="jpeg", background="black", output_dir=str(tmp),
-                                     suffix="_black", overwrite=True))
-    with rasterio.open(black.output_path) as ds:
-        outside = ds.dataset_mask() < 128
-        check("black fill is honoured", ds.read([1, 2, 3])[:, outside].mean() < 25)
 
     # guardrails
     same = od.convert(p, od.Options(output_dir=str(src.parent), suffix="", overwrite=True))

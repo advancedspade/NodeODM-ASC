@@ -340,7 +340,8 @@ def main() -> int:
         out_dir = Path("/tmp/cad-export")
         out_dir.mkdir(parents=True, exist_ok=True)
         opts = od.Options(
-            codec="deflate",  # keeps alpha as band 4 so AutoCAD TRANSPARENCY hides the surround
+            codec="jpeg",
+            quality=90,
             overviews=True,
             sidecars=True,
             resampling="average",

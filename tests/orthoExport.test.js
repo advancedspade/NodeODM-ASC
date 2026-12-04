@@ -19,7 +19,7 @@ const {
     cadStagePrefix,
     outputRelFor,
     succeededOutputRel,
-    estimateDeflateBytes,
+    estimateJpegBytes,
     WARN_OUTPUT_BYTES,
     OUTPUT_REL,
     QUEUED_STALE_MS,
@@ -133,14 +133,14 @@ test("reprojected export is named by EPSG and keep-CRS stays small", () => {
     assert.strictEqual(succeededOutputRel({ status: "running", outputs: ["odm_orthophoto/odm_orthophoto_2225.tif"] }), null);
 });
 
-test("DEFLATE estimate warns above 300 MB", () => {
+test("JPEG estimate warns above 300 MB", () => {
     const { resultFor } = require("../libs/orthoExportEstimate");
-    const large = estimateDeflateBytes(20000, 15000);
-    assert.strictEqual(large, 1308000000);
+    const large = estimateJpegBytes(20000, 15000, 0);
+    assert.strictEqual(large, 318733650);
     assert.ok(large > WARN_OUTPUT_BYTES);
     assert.strictEqual(resultFor({ width: 20000, height: 15000, transparentFraction: 0 }).warn, true);
     const small = resultFor({ width: 1000, height: 1000, transparentFraction: 0.5 });
-    assert.strictEqual(small.estimateBytes, 4360000);
+    assert.strictEqual(small.estimateBytes, 531222);
     assert.strictEqual(small.warn, false);
 });
 

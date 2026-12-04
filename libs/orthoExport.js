@@ -21,21 +21,15 @@ const UNITS_METRES = {
 const MIN_GSD_METRES = 0.01;
 const MAX_GSD_METRES = 10;
 
-// JPEG q90 with overviews, same constants as Plan.estimate_bytes in
+// DEFLATE RGBA with overviews, same constant as Plan.estimate_bytes in
 // cad-ortho-export/ortho_downsizer/plan.py. Scene content moves the result
 // by about 2x; this is only the pre-run warning.
-const JPEG_A = 0.01974;
-const JPEG_K = 0.0411;
-const JPEG_QUALITY = 90;
-const OVERVIEW_GROWTH = 1.332;
+const DEFLATE_BPP = 4.36;
 const WARN_OUTPUT_BYTES = 300 * 1e6;
 
-function estimateJpegBytes(width, height, transparentFraction) {
+function estimateDeflateBytes(width, height) {
     const pixels = Math.max(0, Number(width) || 0) * Math.max(0, Number(height) || 0);
-    const fraction = Math.min(1, Math.max(0, Number(transparentFraction) || 0));
-    const solid = pixels * Math.max(1 - fraction, 0.02);
-    const raw = solid * JPEG_A * Math.exp(JPEG_K * JPEG_QUALITY) * OVERVIEW_GROWTH;
-    return Math.trunc(Math.max(raw, 4096));
+    return Math.trunc(Math.max(pixels * DEFLATE_BPP, 4096));
 }
 
 // A queued row that never becomes running is a start that did not land.
@@ -161,7 +155,7 @@ module.exports = {
     MIN_GSD_METRES,
     MAX_GSD_METRES,
     WARN_OUTPUT_BYTES,
-    estimateJpegBytes,
+    estimateDeflateBytes,
     QUEUED_STALE_MS,
     RUNNING_STALE_MS,
     ORTHO_REL,

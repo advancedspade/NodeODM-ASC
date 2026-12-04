@@ -1,12 +1,12 @@
 /*
 Size warning for the CAD orthophoto form. GDAL on the reference node reads
-the orthophoto header; the JPEG byte model lives in orthoExport.js.
+the orthophoto header; the DEFLATE byte model lives in orthoExport.js.
 */
 "use strict";
 
 const { spawn } = require("child_process");
 const path = require("path");
-const { estimateJpegBytes, WARN_OUTPUT_BYTES } = require("./orthoExport");
+const { estimateDeflateBytes, WARN_OUTPUT_BYTES } = require("./orthoExport");
 
 const SCRIPT = path.join(__dirname, "..", "cad-ortho-export", "estimate_grid.py");
 const TIMEOUT_MS = 20000;
@@ -33,7 +33,7 @@ function cacheSet(key, value) {
 }
 
 function resultFor(grid) {
-    const estimateBytes = estimateJpegBytes(grid.width, grid.height, grid.transparentFraction);
+    const estimateBytes = estimateDeflateBytes(grid.width, grid.height);
     return {
         estimateBytes,
         estimateMb: Math.round(estimateBytes / 1e6),

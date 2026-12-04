@@ -6,15 +6,11 @@ planned output grid, copied out in row strips. That keeps memory flat on the
 the reason it is worth doing this way -- makes the output pixel grid identical
 to what GDAL's own warper would produce, which is what ``verify`` later proves.
 
-Alpha is handled per codec because TIFF gives no single answer:
-
-* ``jpeg``  -- JPEG cannot carry a fourth channel, so RGB is compressed and the
-  footprint travels as a TIFF *internal mask*. GDAL-aware software (QGIS, this
-  tool) sees true transparency; AutoCAD does not read mask bands, so the area
-  outside the flight footprint is filled with a chosen colour first. Left
-  unfilled it would be black, because that is what ODM writes under alpha=0.
-* ``deflate`` / ``lzw`` -- lossless, and the alpha channel survives as a real
-  fourth band that AutoCAD's image transparency honours.
+The flight footprint always travels as a real fourth alpha band, whatever the
+codec. AutoCAD's image transparency honours it, so the area outside the
+footprint disappears instead of showing ODM's black. (A TIFF internal mask
+would not do: AutoCAD does not read mask bands.) With ``jpeg`` the alpha is
+JPEG-compressed with the colour bands, which leaves a thin soft edge.
 """
 
 from __future__ import annotations
@@ -45,8 +41,6 @@ RESAMPLING = {
     "nearest": Resampling.nearest,
 }
 
-BACKGROUND_FILLS = {"white": 255, "black": 0, "none": None}
-
 #: Roughly how much image to hold in RAM at once, per strip.
 _STRIP_BUDGET_BYTES = 64 << 20
 
@@ -71,7 +65,6 @@ OVERVIEW_SAFETY_FLOOR = 1.0
 class Options:
     codec: str = "jpeg"
     quality: int = 90
-    background: str = "white"
     overviews: bool = True
     sidecars: bool = True
     resampling: str = "average"
@@ -166,7 +159,8 @@ def _profile(plan: Plan, opts: Options, band_count: int) -> dict:
         BIGTIFF="IF_SAFER",
     )
     if opts.codec == "jpeg":
-        prof.update(compress="jpeg", photometric="ycbcr",
+        # RGB, not YCbCr: YCbCr is 3-band only and the alpha band makes four.
+        prof.update(compress="jpeg", photometric="rgb",
                     jpeg_quality=int(opts.quality), interleave="pixel")
     elif opts.codec == "lzw":
         prof.update(compress="lzw", predictor=2, interleave="pixel")
@@ -239,11 +233,9 @@ def convert(plan: Plan, opts: Options, progress: ProgressFn | None = None) -> Re
 
     os.makedirs(long_path(out_path.parent), exist_ok=True)
     resamp = RESAMPLING.get(opts.resampling, Resampling.average)
-    fill = BACKGROUND_FILLS.get(opts.background, 255)
 
     try:
-        with rasterio.Env(GDAL_TIFF_INTERNAL_MASK="YES", GDAL_CACHEMAX=512,
-                          NUM_THREADS="ALL_CPUS"):
+        with rasterio.Env(GDAL_CACHEMAX=512, NUM_THREADS="ALL_CPUS"):
             with rasterio.open(src_path) as probe:
                 colour_bands = [i for i, ci in enumerate(probe.colorinterp, start=1)
                                 if ci != ColorInterp.alpha][:3]
@@ -259,8 +251,7 @@ def convert(plan: Plan, opts: Options, progress: ProgressFn | None = None) -> Re
                     f"{src_path.name} has {len(colour_bands)} colour band(s); JPEG "
                     "compression here expects RGB. Use the lossless option instead.")
 
-            keep_alpha = opts.codec != "jpeg" and plan.source.has_alpha
-            band_count = len(colour_bands) + (1 if keep_alpha else 0)
+            band_count = len(colour_bands) + 1
             open_kwargs = {"OVERVIEW_LEVEL": level} if level is not None else {}
 
             with rasterio.open(src_path, **open_kwargs) as src:
@@ -270,9 +261,9 @@ def convert(plan: Plan, opts: Options, progress: ProgressFn | None = None) -> Re
 
                 with WarpedVRT(src, **vrt_opts) as vrt, \
                         rasterio.open(out_path, "w", **_profile(plan, opts, band_count)) as dst:
-                    if keep_alpha:
-                        dst.colorinterp = [ColorInterp.red, ColorInterp.green,
-                                           ColorInterp.blue, ColorInterp.alpha][:band_count]
+                    colour = ([ColorInterp.gray] if len(colour_bands) == 1 else
+                              [ColorInterp.red, ColorInterp.green, ColorInterp.blue])
+                    dst.colorinterp = colour + [ColorInterp.alpha]
 
                     rows = _strip_rows(plan.width, len(colour_bands) + 1)
                     n_strips = max(1, (plan.height + rows - 1) // rows)
@@ -290,15 +281,9 @@ def convert(plan: Plan, opts: Options, progress: ProgressFn | None = None) -> Re
                             data = vrt.read(colour_bands, window=win)
                             mask = vrt.dataset_mask(window=win)
 
-                        if opts.codec == "jpeg" and fill is not None:
-                            data[:, mask < 128] = fill
-
                         dst.write(data, indexes=list(range(1, len(colour_bands) + 1)),
                                   window=win)
-                        if keep_alpha:
-                            dst.write(mask, band_count, window=win)
-                        else:
-                            dst.write_mask(mask, window=win)
+                        dst.write(mask, band_count, window=win)
 
                         report(0.85 * (i + 1) / n_strips,
                                f"Resampling... {100 * (i + 1) // n_strips}%")

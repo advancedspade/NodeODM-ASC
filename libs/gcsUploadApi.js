@@ -549,22 +549,29 @@ function handleDownloadProjectFile(req, res) {
             GCS.contentTypeForPath(objectPath) ||
             "application/octet-stream";
         const filename = path.basename(objectPath);
-        res.setHeader("Content-Type", contentType);
-        res.setHeader("Content-Disposition", `attachment; filename="${filename.replace(/"/g, "")}"`);
-        if (metadata && metadata.size) {
-            res.setHeader("Content-Length", String(metadata.size));
-        }
-        const stream = GCS.createReadStream(objectPath);
-        if (!stream) {
-            return res.status(503).json({ error: "GCS is not initialized" });
-        }
-        stream.on("error", () => {
-            if (!res.headersSent) {
-                res.status(500).json({ error: "Failed to read file from cloud storage." });
-            }
+        GCS.signedDownloadUrl(objectPath, filename, (signErr, url) => {
+            if (url) return res.redirect(302, url);
+            streamProjectFile(res, objectPath, metadata, contentType, filename);
         });
-        stream.pipe(res);
     });
+}
+
+function streamProjectFile(res, objectPath, metadata, contentType, filename) {
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("Content-Disposition", `attachment; filename="${filename.replace(/"/g, "")}"`);
+    if (metadata && metadata.size) {
+        res.setHeader("Content-Length", String(metadata.size));
+    }
+    const stream = GCS.createReadStream(objectPath);
+    if (!stream) {
+        return res.status(503).json({ error: "GCS is not initialized" });
+    }
+    stream.on("error", () => {
+        if (!res.headersSent) {
+            res.status(500).json({ error: "Failed to read file from cloud storage." });
+        }
+    });
+    stream.pipe(res);
 }
 
 function readGcsObjectUtf8(objectPath, cb) {

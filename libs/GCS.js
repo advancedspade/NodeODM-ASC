@@ -32,6 +32,7 @@ let bucket = null;
 let lastInitError = null;
 let projectsListCache = { names: [], fetchedAt: 0 };
 let incompleteProjectsCache = { projects: [], fetchedAt: 0 };
+let signingRetryAt = 0;
 const PROJECTS_LIST_CACHE_MS = 5 * 60 * 1000;
 
 function gcsUploadPrefixPath() {
@@ -684,6 +685,30 @@ module.exports = {
         });
     },
 
+    /**
+     * A 15-minute signed link so the browser downloads straight from GCS
+     * instead of through NodeODM and the gateway. Signing with the VM's
+     * metadata credentials calls IAM signBlob, which needs the service account
+     * to hold roles/iam.serviceAccountTokenCreator on itself. Without it this
+     * returns null and callers stream as before; after a failure it waits 10
+     * minutes before trying again so every download doesn't pay a failed call.
+     */
+    signedDownloadUrl: function(objectPath, filename, cb) {
+        if (!bucket || Date.now() < signingRetryAt) return cb(null, null);
+        bucket.file(objectPath).getSignedUrl({
+            version: "v4",
+            action: "read",
+            expires: Date.now() + 15 * 60 * 1000,
+            responseDisposition: `attachment; filename="${String(filename || "").replace(/"/g, "")}"`
+        }, (err, url) => {
+            if (err) {
+                signingRetryAt = Date.now() + 10 * 60 * 1000;
+                logger.warn(`Signed download URLs unavailable, streaming instead: ${err.message}`);
+                return cb(null, null);
+            }
+            cb(null, url);
+        });
+    },
 
     createReadStream: function(objectPath) {
         if (!bucket) return null;

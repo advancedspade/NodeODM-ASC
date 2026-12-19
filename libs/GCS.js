@@ -44,6 +44,59 @@ function projectFolderPrefix(name) {
     return gcsUploadPrefixPath() + String(name || "").replace(/\/+$/, "") + "/";
 }
 
+// One GCS list call returns at most this many objects. Every walk below holds
+// one page at a time: a finished project can have 160k+ orthophoto tiles, and
+// holding them all as storage File objects takes about 1 GB of heap.
+const LIST_PAGE_SIZE = 1000;
+
+function eachObjectPage(prefix, onPage, cb) {
+    const fetch = (query) => {
+        bucket.getFiles(Object.assign({
+            prefix,
+            autoPaginate: false,
+            maxResults: LIST_PAGE_SIZE,
+            fields: "items(name,size),nextPageToken"
+        }, query || {}), (err, files, nextQuery) => {
+            if (err) return cb(err);
+            onPage(files || [], pageErr => {
+                if (pageErr) return cb(pageErr);
+                if (nextQuery && nextQuery.pageToken) fetch({ pageToken: nextQuery.pageToken });
+                else cb();
+            });
+        });
+    };
+    fetch();
+}
+
+function projectFileEntry(base, obj) {
+    const key = obj.name || "";
+    if (!key.startsWith(base) || key.endsWith("/")) return null;
+    const rel = key.slice(base.length);
+    if (!isDownloadableProjectRelativePath(rel)) return null;
+    const meta = obj.metadata || {};
+    return {
+        path: rel,
+        name: path.basename(key),
+        size: parseInt(meta.size || 0, 10) || 0,
+        contentType: module.exports.contentTypeForPath(key)
+    };
+}
+
+function projectBase(projectName) {
+    const sanitized = sanitizeProjectName(projectName, "");
+    if (!sanitized || sanitized !== String(projectName || "").trim()) return null;
+    return projectFolderPrefix(sanitized);
+}
+
+// "" for the project root, otherwise a downloadable folder ending in "/".
+function normalizeProjectDir(dirRel) {
+    const dir = String(dirRel || "");
+    if (!dir) return "";
+    const trimmed = dir.replace(/\/+$/, "");
+    if (!isDownloadableProjectRelativePath(trimmed)) return null;
+    return trimmed + "/";
+}
+
 function prefixHasAnyObjects(relativePrefix, cb) {
     if (!bucket) {
         return cb(new Error("GCS is not initialized"));
@@ -519,38 +572,86 @@ module.exports = {
     },
 
     /**
-     * List every downloadable file under a project folder (relative paths + size/type).
-     * Uses isDownloadableProjectRelativePath — same gate as /download.
+     * One page of one project folder: the files directly in it and its
+     * subfolders, never their contents. dirRel is "" or "images/".
      */
-    listProjectFiles: function(projectName, cb) {
-        if (!bucket) {
-            return cb(new Error("GCS is not initialized"));
-        }
-        const sanitized = sanitizeProjectName(projectName, "");
-        if (!sanitized || sanitized !== String(projectName || "").trim()) {
-            return cb(new Error("Invalid project name"));
-        }
+    listProjectDir: function(projectName, dirRel, pageToken, cb) {
+        if (!bucket) return cb(new Error("GCS is not initialized"));
+        const base = projectBase(projectName);
+        if (!base) return cb(new Error("Invalid project name"));
+        const dir = normalizeProjectDir(dirRel);
+        if (dir === null) return cb(new Error("Invalid folder"));
 
-        const base = projectFolderPrefix(sanitized);
-        module.exports.listFilesUnderPrefix(base, (err, objects) => {
+        const query = {
+            prefix: base + dir,
+            delimiter: "/",
+            autoPaginate: false,
+            maxResults: LIST_PAGE_SIZE,
+            fields: "items(name,size),prefixes,nextPageToken"
+        };
+        if (pageToken) query.pageToken = String(pageToken);
+        bucket.getFiles(query, (err, objects, nextQuery, apiResponse) => {
             if (err) return cb(err);
-            const files = [];
-            (objects || []).forEach(obj => {
-                const key = obj.name || "";
-                if (!key.startsWith(base)) return;
-                const rel = key.slice(base.length);
-                if (!isDownloadableProjectRelativePath(rel)) return;
-                const meta = obj.metadata || {};
-                files.push({
-                    path: rel,
-                    name: path.basename(key),
-                    size: parseInt(meta.size || 0, 10) || 0,
-                    contentType: module.exports.contentTypeForPath(key)
+            const files = (objects || []).map(obj => projectFileEntry(base, obj)).filter(Boolean);
+            const folders = ((apiResponse && apiResponse.prefixes) || [])
+                .map(p => p.slice(base.length))
+                .filter(rel => isDownloadableProjectRelativePath(rel.replace(/\/+$/, "")));
+            cb(null, {
+                files,
+                folders,
+                nextPageToken: (nextQuery && nextQuery.pageToken) || null
+            });
+        });
+    },
+
+    /**
+     * The project root plus the first page of each top-level folder, so the
+     * outputs the UI looks for (odm_orthophoto/*.tif, odm_report/report.pdf,
+     * orthophoto_tiles/tilemapresource.xml) are present without walking tile
+     * trees. Folders not fully listed come back with complete: false.
+     */
+    listProjectOverview: function(projectName, cb) {
+        const files = [];
+        const rootFolders = [];
+        const readRoot = (pageToken) => {
+            module.exports.listProjectDir(projectName, "", pageToken, (err, page) => {
+                if (err) return cb(err);
+                files.push(...page.files);
+                rootFolders.push(...page.folders);
+                if (page.nextPageToken) return readRoot(page.nextPageToken);
+                async.mapLimit(rootFolders, 8, (folder, done) => {
+                    module.exports.listProjectDir(projectName, folder, null, done);
+                }, (dirErr, pages) => {
+                    if (dirErr) return cb(dirErr);
+                    const folders = [];
+                    rootFolders.forEach((folder, i) => {
+                        const page = pages[i];
+                        files.push(...page.files);
+                        folders.push({ path: folder, complete: !page.nextPageToken, nextPageToken: page.nextPageToken });
+                        page.folders.forEach(sub => folders.push({ path: sub, complete: false, nextPageToken: null }));
+                    });
+                    files.sort((x, y) => x.path.localeCompare(y.path));
+                    cb(null, { files, folders });
                 });
             });
-            files.sort((a, b) => a.path.localeCompare(b.path));
-            cb(null, files);
-        });
+        };
+        readRoot(null);
+    },
+
+    /**
+     * Calls onFile(entry, next) for every downloadable file under dirRel ("" for
+     * the whole project), one GCS page in memory at a time.
+     */
+    eachProjectFile: function(projectName, dirRel, onFile, cb) {
+        if (!bucket) return cb(new Error("GCS is not initialized"));
+        const base = projectBase(projectName);
+        if (!base) return cb(new Error("Invalid project name"));
+        const dir = normalizeProjectDir(dirRel);
+        if (dir === null) return cb(new Error("Invalid folder"));
+        eachObjectPage(base + dir, (objects, nextPage) => {
+            const entries = objects.map(obj => projectFileEntry(base, obj)).filter(Boolean);
+            async.eachSeries(entries, onFile, nextPage);
+        }, cb);
     },
 
     /**
@@ -565,23 +666,24 @@ module.exports = {
         if (!sanitized) return cb(new Error("Invalid project name"));
 
         const base = projectFolderPrefix(sanitized);
-        module.exports.listFilesUnderPrefix(base, (err, objects) => {
-            if (err) return cb(err);
-            const toDelete = (objects || [])
+        let deleted = 0;
+        eachObjectPage(base, (objects, nextPage) => {
+            const toDelete = objects
                 .map(obj => obj.name || "")
                 .filter(key => {
                     if (!key || !key.startsWith(base)) return false;
                     const rel = key.slice(base.length);
                     return !(rel.startsWith("images/") || rel.startsWith("gcp/"));
                 });
-            if (!toDelete.length) return cb(null, { deleted: 0 });
-            module.exports.deleteObjects(toDelete, delErr => {
-                if (delErr) return cb(delErr);
-                module.exports.invalidateProjectsListCache();
-                cb(null, { deleted: toDelete.length });
-            });
+            deleted += toDelete.length;
+            module.exports.deleteObjects(toDelete, nextPage);
+        }, err => {
+            if (err) return cb(err);
+            if (deleted) module.exports.invalidateProjectsListCache();
+            cb(null, { deleted });
         });
     },
+
 
     createReadStream: function(objectPath) {
         if (!bucket) return null;
@@ -744,11 +846,9 @@ module.exports = {
             return cb(new Error("GCS is not initialized"));
         }
         const normalized = String(prefix || "").replace(/\/+$/, "") + "/";
-        bucket.getFiles({ prefix: normalized, autoPaginate: true }, (err, files) => {
-            if (err) return cb(err);
-            if (!files || !files.length) return cb();
-            async.eachLimit(files, 16, (file, done) => file.delete(done), cb);
-        });
+        eachObjectPage(normalized, (files, nextPage) => {
+            async.eachLimit(files, 16, (file, done) => file.delete({ ignoreNotFound: true }, done), nextPage);
+        }, cb);
     },
 
     deletePrefixWithRetry: function(prefix, cb, maxAttempts) {

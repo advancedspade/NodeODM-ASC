@@ -4217,25 +4217,57 @@ $(function() {
     // Turns a flat list of {path, size, contentType} into a nested tree so the
     // browser can navigate one folder at a time instead of dumping every path
     // as a single flat line.
-    function ndmProjectsBuildFileTree(files) {
-        var root = { type: "dir", name: "", children: {} };
-        files.forEach(function(f) {
-            var parts = String(f.path || "").split("/");
-            var node = root;
-            for (var i = 0; i < parts.length; i++) {
-                var part = parts[i];
-                if (!part) continue;
-                if (i === parts.length - 1) {
-                    node.children[part] = { type: "file", name: part, path: f.path, size: f.size, contentType: f.contentType };
-                } else {
-                    if (!node.children[part] || node.children[part].type !== "dir") {
-                        node.children[part] = { type: "dir", name: part, children: {} };
-                    }
-                    node = node.children[part];
-                }
+    // Large projects (160k orthophoto tiles) are listed one folder page at a
+    // time. A dir node is "fetched" once its first page is known and
+    // "complete" once every page is.
+    function ndmProjectsEnsureDir(root, dirPath) {
+        var node = root;
+        var acc = "";
+        String(dirPath || "").split("/").forEach(function(part) {
+            if (!part) return;
+            acc += part + "/";
+            var child = node.children[part];
+            if (!child || child.type !== "dir") {
+                child = { type: "dir", name: part, path: acc, children: {}, complete: false, fetched: false, nextPageToken: null };
+                node.children[part] = child;
             }
+            node = child;
         });
+        return node;
+    }
+
+    function ndmProjectsAddFiles(root, files) {
+        (files || []).forEach(function(f) {
+            var p = String(f.path || "");
+            var slash = p.lastIndexOf("/");
+            var parent = slash >= 0 ? ndmProjectsEnsureDir(root, p.slice(0, slash + 1)) : root;
+            var name = p.slice(slash + 1);
+            if (name) parent.children[name] = { type: "file", name: name, path: f.path, size: f.size, contentType: f.contentType };
+        });
+    }
+
+    function ndmProjectsAddFolders(root, folders) {
+        (folders || []).forEach(function(f) {
+            var node = ndmProjectsEnsureDir(root, f.path);
+            node.complete = !!f.complete;
+            node.nextPageToken = f.nextPageToken || null;
+            node.fetched = node.complete || !!node.nextPageToken;
+        });
+    }
+
+    function ndmProjectsBuildFileTree(files, folders) {
+        var root = { type: "dir", name: "", path: "", children: {}, complete: true, fetched: true, nextPageToken: null };
+        ndmProjectsAddFolders(root, folders);
+        ndmProjectsAddFiles(root, files);
         return root;
+    }
+
+    function ndmProjectsDirKnown(node) {
+        if (!node.complete) return false;
+        return Object.keys(node.children).every(function(k) {
+            var child = node.children[k];
+            return child.type !== "dir" || ndmProjectsDirKnown(child);
+        });
     }
 
     function ndmProjectsTreeNodeAtPath(root, pathParts) {
@@ -4706,16 +4738,43 @@ $(function() {
             function updateSelectUI() {
                 if (selectedPaths.length > 0) {
                     selectActions.style.display = "flex";
-                    selCount.textContent = selectedPaths.length + " file(s) selected";
+                    selCount.textContent = selectedPaths.length + " selected";
                 } else {
                     selectActions.style.display = "none";
                 }
             }
 
-            var tree = ndmProjectsBuildFileTree(files);
+            var tree = ndmProjectsBuildFileTree(files, data && data.folders);
             var currentPath = [];
             var browserDiv = document.createElement("div");
             container.appendChild(browserDiv);
+
+            function loadDir(node, pageToken) {
+                node.loading = true;
+                node.error = null;
+                var dirUrl = url + (url.indexOf("?") >= 0 ? "&" : "?") + "dir=" + encodeURIComponent(node.path) +
+                    (pageToken ? "&pageToken=" + encodeURIComponent(pageToken) : "");
+                ndmGcsGet(dirUrl).done(function(page) {
+                    node.loading = false;
+                    if (page && page.error) {
+                        node.error = page.error;
+                    } else {
+                        ndmProjectsAddFolders(tree, (page.folders || []).filter(function(f) {
+                            var known = ndmProjectsTreeNodeAtPath(tree, f.path.split("/").filter(Boolean));
+                            return !known || !known.fetched;
+                        }));
+                        ndmProjectsAddFiles(tree, page.files);
+                        node.fetched = true;
+                        node.nextPageToken = page.nextPageToken || null;
+                        node.complete = !node.nextPageToken;
+                    }
+                    renderBrowser();
+                }).fail(function(xhr, status) {
+                    node.loading = false;
+                    node.error = ndmAjaxFailMessage(xhr, status, dirUrl);
+                    renderBrowser();
+                });
+            }
 
             function renderBrowser() {
                 browserDiv.innerHTML = "";
@@ -4747,6 +4806,18 @@ $(function() {
                 browserDiv.appendChild(crumb);
 
                 var node = ndmProjectsTreeNodeAtPath(tree, currentPath) || tree;
+                if (!node.fetched && !node.loading && !node.error) {
+                    loadDir(node, null);
+                }
+                if (node.loading || node.error) {
+                    var stateP = document.createElement("p");
+                    stateP.className = "file-meta";
+                    if (node.error) stateP.style.color = "var(--danger,red)";
+                    stateP.textContent = node.error || "Loading files…";
+                    browserDiv.appendChild(stateP);
+                    if (node.loading) return;
+                }
+                if (node.error && !Object.keys(node.children).length) return;
                 var entries = Object.keys(node.children).map(function(k) { return node.children[k]; });
                 entries.sort(function(a, b) {
                     if (a.type !== b.type) return a.type === "dir" ? -1 : 1;
@@ -4773,12 +4844,20 @@ $(function() {
                     cb.style.margin = "0";
 
                     if (entry.type === "dir") {
-                        var descendantPaths = ndmProjectsCollectFiles(entry).map(function(f) { return f.path; });
-                        cb.checked = descendantPaths.length > 0 && descendantPaths.every(function(p) { return selectedPaths.indexOf(p) >= 0; });
-                        cb.indeterminate = !cb.checked && descendantPaths.some(function(p) { return selectedPaths.indexOf(p) >= 0; });
-                        cb.title = "Select all files in this folder";
+                        var known = ndmProjectsDirKnown(entry);
+                        var descendantPaths = known ? ndmProjectsCollectFiles(entry).map(function(f) { return f.path; }) : [];
+                        if (known) {
+                            cb.checked = descendantPaths.length > 0 && descendantPaths.every(function(p) { return selectedPaths.indexOf(p) >= 0; });
+                            cb.indeterminate = !cb.checked && descendantPaths.some(function(p) { return selectedPaths.indexOf(p) >= 0; });
+                            cb.title = "Select all files in this folder";
+                        } else {
+                            // Not listed in full, so the ZIP takes the folder itself.
+                            cb.checked = selectedPaths.indexOf(entry.path) >= 0;
+                            cb.title = "Select the whole folder";
+                        }
                         cb.addEventListener("change", function() {
-                            descendantPaths.forEach(function(p) {
+                            var targets = known ? descendantPaths : [entry.path];
+                            targets.forEach(function(p) {
                                 var i = selectedPaths.indexOf(p);
                                 if (cb.checked && i < 0) selectedPaths.push(p);
                                 else if (!cb.checked && i >= 0) selectedPaths.splice(i, 1);
@@ -4790,7 +4869,7 @@ $(function() {
                         var folderLink = document.createElement("a");
                         folderLink.href = "#";
                         folderLink.style.cssText = "flex:1;text-decoration:none";
-                        folderLink.textContent = "\uD83D\uDCC1 " + entry.name + " (" + descendantPaths.length + ")";
+                        folderLink.textContent = "\uD83D\uDCC1 " + entry.name + (known ? " (" + descendantPaths.length + ")" : "");
                         folderLink.addEventListener("click", function(e) {
                             e.preventDefault();
                             currentPath = currentPath.concat(entry.name);
@@ -4830,6 +4909,18 @@ $(function() {
                 });
 
                 browserDiv.appendChild(fileList);
+
+                if (node.nextPageToken) {
+                    var more = document.createElement("button");
+                    more.type = "button";
+                    more.className = "btn-ghost";
+                    more.style.cssText = "font-size:0.8125rem;margin-top:0.5rem";
+                    more.textContent = "Load more files";
+                    more.addEventListener("click", function() {
+                        loadDir(node, node.nextPageToken);
+                    });
+                    browserDiv.appendChild(more);
+                }
             }
 
             renderBrowser();

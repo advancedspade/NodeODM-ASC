@@ -36,7 +36,7 @@ function isSafeProjectRelativePath(rel) {
     return path.split("/").every(seg => seg && seg !== "." && seg !== "..");
 }
 
-/** Paths omitted from listProjectFiles — download/archive must match. */
+/** Paths omitted from file listings — download/archive must match. */
 function isDownloadableProjectRelativePath(rel) {
     const path = String(rel || "");
     if (!isSafeProjectRelativePath(path)) return false;

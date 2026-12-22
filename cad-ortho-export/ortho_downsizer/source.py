@@ -4,9 +4,8 @@ The one non-obvious measurement here is ``transparent_fraction``. ODM orthophoto
 are a ragged flight footprint inside a rectangular grid, and the surround is
 alpha=0 over *black* RGB. Measured across three real jobs on this machine that
 surround is 12%, 51% and 80% of the image. Anything that discards the alpha
-channel without filling the hole therefore paints a huge black rectangle across
-the drawing, which is why the converter treats background fill as a first-class
-option instead of an afterthought.
+channel therefore paints a huge black rectangle across the drawing, which is
+why the converter always carries alpha through as a real band.
 """
 
 from __future__ import annotations

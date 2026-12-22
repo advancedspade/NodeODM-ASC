@@ -65,7 +65,7 @@ function succeededOutputRel(doc) {
     return listed || outputRelFor(doc.params);
 }
 
-// Under .uploads, which listProjectFiles and /download already omit, and
+// Under .uploads, which file listings and /download already omit, and
 // outside every project prefix (project names cannot start with a dot).
 // The bucket lifecycle rule for this prefix removes staged files an
 // interrupted execution leaves behind.

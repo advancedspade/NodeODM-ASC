@@ -342,7 +342,6 @@ def main() -> int:
         opts = od.Options(
             codec="jpeg",
             quality=90,
-            background="white",
             overviews=True,
             sidecars=True,
             resampling="average",

@@ -420,9 +420,14 @@ function resolveProjectObjectPath(projectName, objectRel) {
     return base ? `${base}/${rel}` : null;
 }
 
+// "images/" (trailing slash) selects a folder, anything else one file.
 function parseArchivePathsQuery(raw) {
     if (raw == null || raw === "") return null;
-    const parts = String(raw).split(",").map(p => resolveProjectRelativePath(p)).filter(Boolean);
+    const parts = String(raw).split(",").map(p => {
+        const rel = resolveProjectRelativePath(p);
+        if (!rel) return null;
+        return /\/$/.test(String(p).trim()) ? rel + "/" : rel;
+    }).filter(Boolean);
     return parts.length ? parts : null;
 }
 
@@ -499,13 +504,29 @@ function handleListProjectFiles(req, res) {
     }
 
     const projectName = String(req.params.projectName || "").trim();
-    GCS.listProjectFiles(projectName, (err, files) => {
+    const dir = req.query.dir ? String(req.query.dir) : "";
+    if (dir) {
+        // One folder, one page: the file browser opening a folder or loading more.
+        return GCS.listProjectDir(projectName, dir, req.query.pageToken || null, (err, page) => {
+            if (err) return res.json({ error: err.message });
+            res.json({
+                projectName,
+                dir,
+                files: page.files,
+                folders: page.folders.map(p => ({ path: p, complete: false, nextPageToken: null })),
+                nextPageToken: page.nextPageToken
+            });
+        });
+    }
+
+    GCS.listProjectOverview(projectName, (err, overview) => {
         if (err) return res.json({ error: err.message });
         res.json({
             projectName,
             displayName: projectDisplayName(projectName),
-            fileCount: (files || []).length,
-            files: files || []
+            fileCount: overview.files.length,
+            files: overview.files,
+            folders: overview.folders
         });
     });
 }
@@ -528,22 +549,29 @@ function handleDownloadProjectFile(req, res) {
             GCS.contentTypeForPath(objectPath) ||
             "application/octet-stream";
         const filename = path.basename(objectPath);
-        res.setHeader("Content-Type", contentType);
-        res.setHeader("Content-Disposition", `attachment; filename="${filename.replace(/"/g, "")}"`);
-        if (metadata && metadata.size) {
-            res.setHeader("Content-Length", String(metadata.size));
-        }
-        const stream = GCS.createReadStream(objectPath);
-        if (!stream) {
-            return res.status(503).json({ error: "GCS is not initialized" });
-        }
-        stream.on("error", () => {
-            if (!res.headersSent) {
-                res.status(500).json({ error: "Failed to read file from cloud storage." });
-            }
+        GCS.signedDownloadUrl(objectPath, filename, (signErr, url) => {
+            if (url) return res.redirect(302, url);
+            streamProjectFile(res, objectPath, metadata, contentType, filename);
         });
-        stream.pipe(res);
     });
+}
+
+function streamProjectFile(res, objectPath, metadata, contentType, filename) {
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("Content-Disposition", `attachment; filename="${filename.replace(/"/g, "")}"`);
+    if (metadata && metadata.size) {
+        res.setHeader("Content-Length", String(metadata.size));
+    }
+    const stream = GCS.createReadStream(objectPath);
+    if (!stream) {
+        return res.status(503).json({ error: "GCS is not initialized" });
+    }
+    stream.on("error", () => {
+        if (!res.headersSent) {
+            res.status(500).json({ error: "Failed to read file from cloud storage." });
+        }
+    });
+    stream.pipe(res);
 }
 
 function readGcsObjectUtf8(objectPath, cb) {
@@ -642,62 +670,59 @@ function handleArchiveProject(req, res) {
     }
 
     const pathFilter = parseArchivePathsQuery(req.query.paths);
-    if (pathFilter && pathFilter.length === 1) {
-        // Single-file selection streams directly — no zip wrapper.
+    if (pathFilter && pathFilter.length === 1 && !pathFilter[0].endsWith("/")) {
+        // Single-file selection downloads directly — no zip wrapper.
         req.query.path = pathFilter[0];
         return handleDownloadProjectFile(req, res);
     }
 
-    GCS.listProjectFiles(projectName, (err, files) => {
-        if (err) {
-            return res.status(500).json({ error: err.message });
+    // Folders are walked one GCS page at a time and each file is appended only
+    // after the previous one is written, so memory stays flat even for the
+    // whole project with its tile tree.
+    const targets = pathFilter || [""];
+    const base = gcsDestPathForProject(sanitized, config.gcsUploadPrefix);
+    const zipName = `${sanitized}.zip`;
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Disposition", `attachment; filename="${zipName}"`);
+
+    const archive = archiver("zip", { store: true });
+    let failed = false;
+    const fail = (err) => {
+        if (failed) return;
+        failed = true;
+        logger.error(`Project archive failed for ${projectName}: ${err.message}`);
+        archive.abort();
+        if (!res.headersSent) res.status(500).json({ error: "Failed to build project archive." });
+        else res.destroy(err);
+    };
+    archive.on("error", fail);
+    archive.pipe(res);
+
+    let count = 0;
+    const appendFile = (rel, next) => {
+        if (failed) return next(new Error("archive aborted"));
+        const stream = GCS.createReadStream(`${base}/${rel}`);
+        if (!stream) return next(new Error("GCS is not initialized"));
+        stream.on("error", next);
+        archive.once("entry", () => next());
+        archive.append(stream, { name: rel });
+        count++;
+    };
+
+    async.eachSeries(targets, (target, nextTarget) => {
+        if (target === "" || target.endsWith("/")) {
+            return GCS.eachProjectFile(projectName, target, (file, next) => appendFile(file.path, next), nextTarget);
         }
-
-        let selected = files || [];
-        if (pathFilter) {
-            const wanted = new Set(pathFilter);
-            selected = selected.filter(f => wanted.has(f.path));
-        }
-
-        if (!selected.length) {
-            return res.status(404).json({ error: "No downloadable files found for this project." });
-        }
-
-        const base = gcsDestPathForProject(sanitized, config.gcsUploadPrefix);
-        const zipName = `${sanitized}.zip`;
-        res.setHeader("Content-Type", "application/zip");
-        res.setHeader("Content-Disposition", `attachment; filename="${zipName}"`);
-
-        const archive = archiver("zip", { store: true });
-        archive.on("error", archiveErr => {
-            logger.error(`Project archive failed for ${projectName}: ${archiveErr.message}`);
-            if (!res.headersSent) {
-                res.status(500).json({ error: "Failed to build project archive." });
-            } else {
-                res.destroy(archiveErr);
-            }
+        if (!isDownloadableProjectRelativePath(target)) return nextTarget();
+        GCS.objectExists(`${base}/${target}`, (exErr, exists) => {
+            if (exErr) return nextTarget(exErr);
+            if (!exists) return nextTarget();
+            appendFile(target, nextTarget);
         });
-        archive.pipe(res);
-
-        async.eachSeries(selected, (file, next) => {
-            const objectPath = `${base}/${file.path}`;
-            const stream = GCS.createReadStream(objectPath);
-            if (!stream) return next(new Error("GCS is not initialized"));
-            stream.on("error", next);
-            archive.append(stream, { name: file.path });
-            // archiver consumes the stream; move on once it's queued.
-            next();
-        }, appendErr => {
-            if (appendErr) {
-                logger.error(`Project archive append failed for ${projectName}: ${appendErr.message}`);
-                archive.abort();
-                if (!res.headersSent) {
-                    return res.status(500).json({ error: "Failed to build project archive." });
-                }
-                return res.destroy(appendErr);
-            }
-            archive.finalize();
-        });
+    }, err => {
+        if (err) return fail(err);
+        if (!count) logger.warn(`Project archive for ${projectName} matched no files`);
+        archive.finalize();
     });
 }
 

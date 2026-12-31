@@ -954,7 +954,18 @@ module.exports = class Task{
             };
 
             if (GCS.enabled() && !this.gcsRawInputsUploaded) {
-                this.uploadRawInputsToGcs(() => runOdm());
+                const attempt = this.startAttempt = {};
+                this.uploadRawInputsToGcs(() => {
+                    // Canceled and restarted meanwhile: the newer start owns the task.
+                    if (this.startAttempt !== attempt) return;
+
+                    // A cancel during the backup has no process to kill, so it
+                    // has to be honored here. The images are only in the bucket
+                    // now, which is why cancel could not release them itself.
+                    if (this.isCanceled()) return this.releaseGcsProject(() => finished());
+
+                    runOdm();
+                });
             } else {
                 runOdm();
             }

@@ -165,11 +165,12 @@ class TaskManager{
 
                 async.each(tasks, (taskJson, done) => {
                     Task.CreateFromSerialized(taskJson, (err, task) => {
-                        if (err) done(err);
-                        else{
-                            this.tasks[task.uuid] = task;
-                            done();
-                        }
+                        // Skip only this task. Passing the error on would end the
+                        // restore early, and the orphan sweep that follows would
+                        // delete the images of tasks not restored yet.
+                        if (err) logger.warn(`Could not restore task ${taskJson.uuid}: ${err.message}`);
+                        else this.tasks[task.uuid] = task;
+                        done();
                     });
                 }, err => {
                     logger.info(`Initialized ${tasks.length} tasks`);
@@ -209,6 +210,7 @@ class TaskManager{
                     task.callWebhooks();
 
                     this.removeFromRunningQueue(task);
+                    this.dumpTaskList();
                     this.processNextTask();
                 });
 
@@ -237,6 +239,7 @@ class TaskManager{
     addNew(task){
         assert(task.constructor.name === "Task", "Must be a Task object");
         this.tasks[task.uuid] = task;
+        this.dumpTaskList();
 
         this.processNextTask();
     }
@@ -249,6 +252,7 @@ class TaskManager{
             if (!task.isCanceled()){
                 task.cancel(err => {
                     this.removeFromRunningQueue(task);
+                    this.dumpTaskList();
                     this.processNextTask();
                     cb(err);
                 });
@@ -268,6 +272,7 @@ class TaskManager{
                     task.cleanup(err => {
                         if (!err){
                             delete(this.tasks[uuid]);
+                            this.dumpTaskList();
                             this.processNextTask();
                             cb(null);
                         }else cb(err);
@@ -284,7 +289,10 @@ class TaskManager{
         let task = this.find(uuid, cb);
         if (task){
             task.restart(options, err => {
-                if (!err) this.processNextTask();
+                if (!err){
+                    this.dumpTaskList();
+                    this.processNextTask();
+                }
                 cb(err);
             });
         }
@@ -298,7 +306,8 @@ class TaskManager{
     }
 
     // Serializes the list of tasks and saves it
-    // to disk
+    // to disk. Called on every change, because startup deletes the
+    // folder of any task that is missing from this file.
     dumpTaskList(done){
         let output = [];
 
@@ -306,11 +315,16 @@ class TaskManager{
             output.push(this.tasks[uuid].serialize());
         }
 
-        fs.writeFile(TASKS_DUMP_FILE, JSON.stringify(output), err => {
-            if (err) logger.error(`Could not dump tasks: ${err.message}`);
-            else logger.debug("Dumped tasks list.");
-            if (done !== undefined) done();
-        });
+        // Synchronous so dumps cannot overlap, and renamed into place so a
+        // crash mid-write cannot leave a truncated list.
+        try{
+            fs.writeFileSync(`${TASKS_DUMP_FILE}.tmp`, JSON.stringify(output));
+            fs.renameSync(`${TASKS_DUMP_FILE}.tmp`, TASKS_DUMP_FILE);
+            logger.debug("Dumped tasks list.");
+        }catch(err){
+            logger.error(`Could not dump tasks: ${err.message}`);
+        }
+        if (done !== undefined) done();
     }
 
     getQueueCount(){
